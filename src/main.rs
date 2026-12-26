@@ -4,6 +4,7 @@ use inter_gdrive::{
     auth::{self, Store},
     drive::{ClientOptions, DriveClient},
     engine::{self, Account, TransferOptions},
+    gcloud,
     grants::Journal,
     progress::{self, Display, Progress},
     types::*,
@@ -39,6 +40,9 @@ enum Cmd {
         /// OAuth client JSON from Google Cloud Console. Needed once
         #[arg(long, value_name = "FILE")]
         client_secret: Option<PathBuf>,
+        /// Sign in through Google's gcloud program, so no client file is needed. Experimental: Google may block it
+        #[arg(long, conflicts_with = "client_secret")]
+        gcloud: bool,
         /// Only print the sign-in link
         #[arg(long)]
         no_browser: bool,
@@ -172,15 +176,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     };
 
     match cli.cmd {
-        Cmd::Login { emails, client_secret, no_browser } => {
+        Cmd::Login { emails, client_secret, gcloud, no_browser } => {
             if let Some(p) = client_secret {
                 store.import_client(&p)?;
             }
-            if !store.has_client() {
-                bail!("no OAuth client yet. Create a free one (see \"Set up\" in README.md), then run:\n  igd login {} --client-secret client_secret.json", emails.join(" "));
+            if !gcloud && !store.has_client() {
+                bail!("no OAuth client yet. Create a free one (see \"Set up\" in README.md), then run:\n  igd login {} --client-secret client_secret.json\nOr try to sign in through Google's gcloud program (experimental):\n  igd login --gcloud {}", emails.join(" "), emails.join(" "));
             }
             for email in &emails {
-                auth::login(&store, email, !no_browser).await.with_context(|| format!("login for {email}"))?;
+                let done = match gcloud {
+                    true => gcloud::login(&store, email, !no_browser).await,
+                    false => auth::login(&store, email, !no_browser).await,
+                };
+                done.with_context(|| format!("login for {email}"))?;
                 eprintln!("Signed in: {email}");
             }
         }
@@ -197,7 +205,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 match about {
                     Ok(a) => {
                         let limit = a.limit.map_or("unlimited".into(), |l| indicatif::HumanBytes(l).to_string());
-                        println!("{email}  {} of {limit} used", indicatif::HumanBytes(a.usage));
+                        let how = if store.uses_gcloud(&email) { "  (gcloud)" } else { "" };
+                        println!("{email}  {} of {limit} used{how}", indicatif::HumanBytes(a.usage));
                     }
                     Err(e) => println!("{email}  problem: {e:#}"),
                 }
