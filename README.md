@@ -4,7 +4,25 @@ Copy files from one Google Drive account to another, from the command line.
 
 Google copies the data on its own servers. Your files do not pass through your computer, so your internet speed does not limit the transfer.
 
-## Set up (once)
+## Install
+
+Needs [Rust](https://rustup.rs):
+
+```bash
+cargo install --path .
+```
+
+## Choose how to sign in
+
+| | Your own client file | `--gcloud` (experimental) |
+|---|---|---|
+| Set up | About six steps, once | Install Google's `gcloud` program |
+| Supported by Google | Yes | No promise. Google may block it at any time |
+| Who keeps the login | `igd` | `gcloud` |
+
+Transfers work the same way with both. You can use a different method for each account.
+
+### Method 1: your own client file
 
 Google requires an "OAuth client", which is a free ID for the program. You create it yourself, so nobody else has access.
 
@@ -15,19 +33,27 @@ Google requires an "OAuth client", which is a free ID for the program. You creat
 
 In "Testing" status, Google ends each login after 7 days and you must sign in again. To avoid this, press **Publish app** on the Audience page. Google then shows an "unverified app" warning when you sign in. Because it is your own app, choose **Advanced** and continue.
 
-Build and install (needs [Rust](https://rustup.rs)):
-
-```bash
-cargo install --path .
-```
-
-## Use
-
 Sign in to both accounts. The browser opens one time for each:
 
 ```bash
 igd login first@gmail.com second@gmail.com --client-secret ~/Downloads/client_secret.json
 ```
+
+### Method 2: gcloud (experimental)
+
+[Install gcloud](https://cloud.google.com/sdk/docs/install), then sign in to both accounts:
+
+```bash
+igd login --gcloud first@gmail.com second@gmail.com
+```
+
+- This gives `gcloud` itself access to your Drive and your Google Cloud projects. If `gcloud` already has a login for that account, it is replaced.
+- `igd` saves no password or token. It asks `gcloud` for a short-lived token when it needs one.
+- If Google shows "This app is blocked", use method 1.
+- If the browser cannot finish the sign-in, add `--no-browser` and paste the code from the web page into the terminal.
+- `igd logout` does not sign you out of `gcloud`. For that, run `gcloud auth revoke EMAIL`.
+
+## Use
 
 Look first, then copy:
 

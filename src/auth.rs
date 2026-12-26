@@ -24,6 +24,8 @@ use tokio::{
 use url::Url;
 
 const SCOPE: &str = "https://www.googleapis.com/auth/drive";
+/// Tells which account a token belongs to.
+pub(crate) const ABOUT: &str = "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Refresh this long before the access token expires.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(120);
@@ -61,7 +63,7 @@ impl Endpoints {
             auth: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             token: "https://oauth2.googleapis.com/token".into(),
             revoke: "https://oauth2.googleapis.com/revoke".into(),
-            about: "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)".into(),
+            about: ABOUT.into(),
         }
     }
 }
@@ -74,8 +76,15 @@ struct OAuthClient {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SavedLogin {
-    refresh_token: String,
+#[serde(untagged)]
+pub(crate) enum SavedLogin {
+    OAuth {
+        refresh_token: String,
+    },
+    /// gcloud holds the login. There is no secret in our file.
+    Gcloud {
+        gcloud: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -138,23 +147,32 @@ impl Store {
 
     /// Error text tells the user to run `igd login <email>` when there is no login.
     pub fn provider(&self, email: &str) -> Result<Arc<dyn TokenProvider>> {
-        Ok(Arc::new(self.provider_with(email, Endpoints::google())?))
+        self.provider_with(email, Endpoints::google())
     }
 
-    fn provider_with(&self, email: &str, endpoints: Endpoints) -> Result<Provider> {
+    /// The account signed in with `--gcloud`.
+    pub fn uses_gcloud(&self, email: &str) -> bool {
+        normalize_email(email).is_ok_and(|e| matches!(self.load_login(&e), Ok(SavedLogin::Gcloud { .. })))
+    }
+
+    fn provider_with(&self, email: &str, endpoints: Endpoints) -> Result<Arc<dyn TokenProvider>> {
         let email = normalize_email(email)?;
-        let refresh_token = self.load_login(&email)?.refresh_token;
-        Ok(Provider {
+        let refresh_token = match self.load_login(&email)? {
+            SavedLogin::OAuth { refresh_token } => refresh_token,
+            SavedLogin::Gcloud { .. } => return Ok(Arc::new(crate::gcloud::provider(email))),
+        };
+        Ok(Arc::new(Provider {
             client: self.client()?,
             http: http_client()?,
             email,
             refresh_token,
             endpoints,
             cache: Mutex::new(None),
-        })
+        }))
     }
 
     /// Revoke the token at Google (best effort) and delete the local file.
+    /// A gcloud login stays in gcloud, because the user may need it for other work.
     pub async fn logout(&self, email: &str) -> Result<()> {
         self.logout_with(email, &Endpoints::google()).await
     }
@@ -166,9 +184,12 @@ impl Store {
             bail!("{email} is not signed in");
         }
         let revoked = async {
-            let login = self.load_login(&email)?;
+            let SavedLogin::OAuth { refresh_token } = self.load_login(&email)? else {
+                eprintln!("gcloud still has this login. To remove it there too, run: gcloud auth revoke {email}");
+                return Ok(());
+            };
             let http = http_client()?;
-            let (status, body) = send(|| http.post(&endpoints.revoke).form(&[("token", &login.refresh_token)])).await?;
+            let (status, body) = send(|| http.post(&endpoints.revoke).form(&[("token", &refresh_token)])).await?;
             // invalid_token: it was already revoked or has expired.
             if !status.is_success() && body["error"] != "invalid_token" {
                 bail!("{}", describe(status, &body));
@@ -210,7 +231,7 @@ impl Store {
         }
     }
 
-    fn save_login(&self, email: &str, login: &SavedLogin) -> Result<()> {
+    pub(crate) fn save_login(&self, email: &str, login: &SavedLogin) -> Result<()> {
         create_private_dir(&self.dir.join("tokens"))?;
         write_private(&self.token_path(email), login)
     }
@@ -288,18 +309,25 @@ async fn login_with(
         bail!("Google Drive access was not allowed. Run `igd login {email}` again and tick the Google Drive box");
     }
 
-    let (status, about) = send(|| http.get(&endpoints.about).bearer_auth(&token.access_token)).await?;
+    check_account(&endpoints.about, &token.access_token, &email).await?;
+    let refresh_token = token.refresh_token.context("Google sent no refresh token; try again")?;
+    store.save_login(&email, &SavedLogin::OAuth { refresh_token })
+}
+
+/// Fails if the token cannot use Drive or belongs to another account than `email`.
+pub(crate) async fn check_account(about_url: &str, token: &str, email: &str) -> Result<()> {
+    let http = http_client()?;
+    let (status, about) = send(|| http.get(about_url).bearer_auth(token)).await?;
     if !status.is_success() {
         bail!("cannot check which account signed in: {}", describe(status, &about));
     }
     let actual = about["user"]["emailAddress"].as_str().context("Google did not say which account signed in")?;
-    if !actual.eq_ignore_ascii_case(&email) {
+    if !actual.eq_ignore_ascii_case(email) {
         bail!(
             "you signed in as {actual}, but this login is for {email}. Nothing was saved. Try again and choose {email}"
         );
     }
-    let refresh_token = token.refresh_token.context("Google sent no refresh token; try again")?;
-    store.save_login(&email, &SavedLogin { refresh_token })
+    Ok(())
 }
 
 struct Provider {
@@ -536,7 +564,7 @@ fn stdin_lines() -> Option<&'static Mutex<mpsc::UnboundedReceiver<String>>> {
     })
 }
 
-fn is_wsl() -> bool {
+pub(crate) fn is_wsl() -> bool {
     cfg!(target_os = "linux")
         && (std::env::var_os("WSL_DISTRO_NAME").is_some()
             || fs::read_to_string("/proc/version").is_ok_and(|v| v.to_lowercase().contains("microsoft")))
@@ -581,13 +609,13 @@ fn challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))
 }
 
-/// Lowercase the email and make sure it is safe as a file name.
-fn normalize_email(email: &str) -> Result<String> {
+/// Lowercase the email and make sure it is safe as a file name and as a program argument.
+pub(crate) fn normalize_email(email: &str) -> Result<String> {
     let e = email.trim().to_lowercase();
     let shape =
         e.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty() && !host.contains('@'));
     let chars = e.chars().all(|c| c.is_ascii_graphic() && !r#"/\:*?"<>|"#.contains(c));
-    if !shape || !chars || e.starts_with('.') || e.len() > 200 {
+    if !shape || !chars || e.starts_with(['.', '-']) || e.len() > 200 {
         bail!("{email:?} is not a valid email address");
     }
     Ok(e)
@@ -742,14 +770,16 @@ mod tests {
     fn private_files() {
         use std::os::unix::fs::PermissionsExt;
         let (_tmp, store) = store();
-        store.save_login("a@x.com", &SavedLogin { refresh_token: "r".into() }).unwrap();
-        store.save_login("a@x.com", &SavedLogin { refresh_token: "r2".into() }).unwrap();
+        store.save_login("a@x.com", &SavedLogin::OAuth { refresh_token: "r".into() }).unwrap();
+        store.save_login("a@x.com", &SavedLogin::OAuth { refresh_token: "r2".into() }).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&store.dir), mode(&store.dir.join("tokens"))), (0o700, 0o700));
         assert_eq!((mode(&store.client_path()), mode(&store.token_path("a@x.com"))), (0o600, 0o600));
         assert_eq!(fs::read_dir(store.dir.join("tokens")).unwrap().count(), 1, "temp file left behind");
         assert_eq!(store.accounts().unwrap(), ["a@x.com"]);
-        assert_eq!(store.load_login("a@x.com").ok().unwrap().refresh_token, "r2");
+        assert!(
+            matches!(store.load_login("a@x.com"), Ok(SavedLogin::OAuth { refresh_token }) if refresh_token == "r2")
+        );
         assert!(store.provider("b@x.com").err().unwrap().to_string().contains("igd login b@x.com"));
     }
 
@@ -769,7 +799,10 @@ mod tests {
             browser(url, "code=SECRET");
         };
         login_with(&store, "ME@x.com", &ep, None, show).await.unwrap();
-        assert_eq!(store.load_login("me@x.com").ok().unwrap().refresh_token, "rt");
+        assert!(
+            matches!(store.load_login("me@x.com"), Ok(SavedLogin::OAuth { refresh_token }) if refresh_token == "rt")
+        );
+        assert!(!store.uses_gcloud("me@x.com"));
         store.logout_with("me@x.com", &ep).await.unwrap();
         assert!(store.accounts().unwrap().is_empty());
         assert!(store.logout_with("me@x.com", &ep).await.is_err());
@@ -811,7 +844,7 @@ mod tests {
     #[tokio::test]
     async fn one_refresh_for_many_callers() {
         let (_tmp, store) = store();
-        store.save_login("me@x.com", &SavedLogin { refresh_token: "rt".into() }).unwrap();
+        store.save_login("me@x.com", &SavedLogin::OAuth { refresh_token: "rt".into() }).unwrap();
         // Call 1 fails with a 503 and must be retried.
         let (ep, calls) = google("me@x.com", |n, p| {
             assert_eq!(p["refresh_token"], "rt");
@@ -831,7 +864,7 @@ mod tests {
     #[tokio::test]
     async fn short_lived_and_revoked_tokens() {
         let (_tmp, store) = store();
-        store.save_login("me@x.com", &SavedLogin { refresh_token: "rt".into() }).unwrap();
+        store.save_login("me@x.com", &SavedLogin::OAuth { refresh_token: "rt".into() }).unwrap();
         // 100 s is inside the 2 minute margin, so the second call refreshes again.
         let (ep, _) = google("me@x.com", |n, _| match n {
             1 => (200, json!({"access_token": "at", "expires_in": 100})),
